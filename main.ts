@@ -19,23 +19,26 @@ import { runBars, type BuyInput, type OrderInput, type SellInput } from './vendo
 // sign-flipped replays of it, favouring parameter plateaus over peaks) ---
 const HOLD_COUNT = 4; // positions held at once; 4 x 25% = fully invested
 const MOMENTUM: ReadonlyArray<readonly [number, number]> = [
-  [3, 1],
-  [6, 1],
+  [4, 1],
   [12, 1],
-  [24, 0.7],
+  [24, 1],
 ];
 const TREND_WEIGHT = 0.5;
 const VOL_PENALTY = 0.1;
 const VOL_CAP = 0.03; // skip entries whose hourly volatility is extreme
 const EMA_FAST = 6;
 const EMA_SLOW = 24;
-const START_BAR = 2; // first trading bar that may open positions
+const START_BAR = 4; // first trading bar that may open positions
 const EVAL_EVERY = 12; // bars between rotation decisions
 const MIN_HOLD = 18; // bars a position is immune to rank-based exits
-const TRAIL_STOP = 0.09; // exit if close falls this far below its peak close
+const TRAIL_STOP = 0.1; // exit if close falls this far below its peak close
 const ROTATE_GAP = 0.006; // challenger must beat a held symbol by this score
-const RANK_HYSTERESIS = 2; // held symbol must fall this far past the cut
-const DRAWDOWN_BRAKE = 0.09; // flatten once equity falls this far from peak
+const RANK_HYSTERESIS = 1; // held symbol must fall this far past the cut
+const DRAWDOWN_BRAKE = 0.09;
+const WEAK_SCORE = -0.012; // a held symbol scoring below this is sold at an eval
+const MARKET_OFF_SCORE = -0.004; // market-wide momentum below this halves exposure
+const MARKET_OFF_FROM = 18; // first bar the market brake may engage
+const HOLD_COUNT_OFF = 2; // positions kept while the market brake is on // flatten once equity falls this far from peak
 const PROBE_WEIGHT = 0.03;
 const BUY_SLIPPAGE_BPS = 150;
 const SELL_SLIPPAGE_BPS = 10_000; // an exit that is refused protects nobody
@@ -53,6 +56,10 @@ const symbols = new Map<string, SymbolState>();
 let filledTrades = 0;
 let peakEquity = 0;
 let brakeCooldownUntil = -1;
+// Equal-weight market index in log space, for the market-wide brake.
+const marketIndex: number[] = [];
+let marketEmaFast = 0;
+let marketEmaSlow = 0;
 
 function stateFor(symbol: string, firstClose: number): SymbolState {
   let s = symbols.get(symbol);
@@ -110,6 +117,29 @@ await runBars({
       s.closes.push(close);
       if (state.positions.has(b.symbol) && close > s.peakClose) s.peakClose = close;
     }
+    // One market-index point per batch: mean log return since each symbol's
+    // first close, so no symbol's price scale can dominate the brake.
+    {
+      let sum = 0;
+      let count = 0;
+      for (const s of symbols.values()) {
+        if (s.closes.length > 0) {
+          sum += Math.log(s.closes[s.closes.length - 1]! / s.closes[0]!);
+          count++;
+        }
+      }
+      if (count > 0) {
+        const point = sum / count;
+        if (marketIndex.length > 0) {
+          marketEmaFast += (2 / (EMA_FAST + 1)) * (point - marketEmaFast);
+          marketEmaSlow += (2 / (EMA_SLOW + 1)) * (point - marketEmaSlow);
+        } else {
+          marketEmaFast = point;
+          marketEmaSlow = point;
+        }
+        marketIndex.push(point);
+      }
+    }
     if (state.warmingUp) return [];
     // A probe whose buy was refused, or whose sell has filled, is finished.
     for (const [symbol, s] of symbols) {
@@ -134,8 +164,26 @@ await runBars({
     const sells: SellInput[] = [];
     const buys: BuyInput[] = [];
     const sellSet = new Set<string>();
-    const evalNow = bar % EVAL_EVERY === 0 || bar <= START_BAR;
+    const evalNow = bar >= START_BAR && (bar - START_BAR) % EVAL_EVERY === 0;
     const brake = drawdown > DRAWDOWN_BRAKE && bar > brakeCooldownUntil;
+    // Market brake: when the whole universe's blended momentum is clearly
+    // negative, hold only the two strongest names instead of four.
+    let marketScore = 0;
+    {
+      const k = marketIndex.length - 1;
+      if (k >= 1) {
+        let weighted = 0;
+        let weights = 0;
+        for (const [horizon, weight] of MOMENTUM) {
+          const h = Math.min(horizon, k);
+          weighted += (weight * (marketIndex[k]! - marketIndex[k - h]!)) / Math.sqrt(h);
+          weights += weight;
+        }
+        marketScore = weighted / weights + TREND_WEIGHT * (marketEmaFast - marketEmaSlow);
+      }
+    }
+    const riskOff = bar >= MARKET_OFF_FROM && marketScore < MARKET_OFF_SCORE;
+    const targetCount = riskOff ? HOLD_COUNT_OFF : HOLD_COUNT;
 
     // --- exits ---
     for (const symbol of universe) {
@@ -152,12 +200,14 @@ await runBars({
       }
       const stopHit = s.peakClose > 0 && close < s.peakClose * (1 - TRAIL_STOP);
       const heldBars = bar - s.entryBar;
-      const cutScore = scores.get(ranked[Math.min(HOLD_COUNT, ranked.length - 1)]!)!.value;
+      const cutScore = scores.get(ranked[Math.min(targetCount, ranked.length - 1)]!)!.value;
       const crowdedOut =
-        rank.get(symbol)! >= HOLD_COUNT + RANK_HYSTERESIS &&
+        rank.get(symbol)! >= targetCount + RANK_HYSTERESIS &&
         heldBars >= MIN_HOLD &&
         scores.get(symbol)!.value < cutScore - ROTATE_GAP;
-      if (stopHit || brake || (evalNow && crowdedOut)) {
+      const weak = scores.get(symbol)!.value < WEAK_SCORE && heldBars >= MIN_HOLD;
+      const regimeOut = riskOff && rank.get(symbol)! >= targetCount && heldBars >= MIN_HOLD;
+      if (stopHit || brake || (evalNow && (crowdedOut || weak || regimeOut))) {
         sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SELL_SLIPPAGE_BPS });
         sellSet.add(symbol);
       }
@@ -173,7 +223,7 @@ await runBars({
     // strongest HOLD_COUNT names; cash is only a by-product of the caps) ---
     if (evalNow && bar >= START_BAR && !brake) {
       let slots =
-        HOLD_COUNT -
+        targetCount -
         universe.filter((x) => state.positions.has(x) && !sellSet.has(x) && symbols.get(x)!.probeSellBar < 0).length;
       let cashLeft = Number(state.cash);
       for (const symbol of ranked) {
@@ -195,6 +245,7 @@ await runBars({
         if (slots <= 0) break;
         if (sellSet.has(symbol)) continue;
         if (scores.get(symbol)!.vol > VOL_CAP) continue;
+        if (riskOff && scores.get(symbol)!.value <= 0) continue;
         const amount = Math.min(weightCap * equity, Number(state.weightRoom(symbol)), cashLeft);
         if (amount < minNotional) continue;
         buys.push({ side: 'buy', symbol, notional_quote_units: BigInt(Math.floor(amount)), max_slippage_bps: BUY_SLIPPAGE_BPS });
@@ -217,10 +268,13 @@ await runBars({
       if (candidate !== undefined && amount >= minNotional && amount <= Number(state.cash)) {
         buys.push({ side: 'buy', symbol: candidate, notional_quote_units: BigInt(amount), max_slippage_bps: BUY_SLIPPAGE_BPS });
         symbols.get(candidate)!.probeSellBar = bar + 2;
-      } else if (candidate === undefined) {
-        const weakest = ranked[ranked.length - 1]!;
-        const held = state.positions.get(weakest);
-        if (held !== undefined && !sellSet.has(weakest)) {
+      } else {
+        // Fully invested (or everything held): a small partial sell of the
+        // weakest held name counts as a trade and frees cash for the next
+        // probe, so the pace is met either way.
+        const weakest = [...ranked].reverse().find((x) => state.positions.has(x) && !sellSet.has(x));
+        if (weakest !== undefined) {
+          const held = state.positions.get(weakest)!;
           const qty = (held.qty * 3n) / 100n;
           if (qty > 0n) sells.push({ side: 'sell', symbol: weakest, qty, max_slippage_bps: SELL_SLIPPAGE_BPS });
         }

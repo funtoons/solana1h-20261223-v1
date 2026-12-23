@@ -8,15 +8,16 @@ Deterministic paper-trading bot for the make.fun `solana-bars-1h` template
 ## Strategy
 
 Slow relative-momentum rotation. Every symbol is scored on blended
-multi-horizon (3/6/12/24h) momentum, confirmed by a 6/24 EMA trend spread
+multi-horizon (4/12/24h) momentum, confirmed by a 6/24 EMA trend spread
 and penalised by recent hourly volatility. The bot holds the four strongest
 symbols at the 25% weight cap and re-decides only every 12 bars, because
 hourly signals are mostly noise and each round trip costs about 0.3% in
-fees and modelled slippage. A held symbol leaves early only on a 9%
+fees and modelled slippage. A held symbol leaves early only on a 10%
 trailing stop from its peak close or a 9% portfolio drawdown brake;
 ordinary rank changes must clear a score gap and a minimum holding period,
-so the bot does not churn. Idle cash from exits tops the strongest held
-names back up to the cap. Small 3% probe round trips are paced through the
+so the bot does not churn. When the whole universe's momentum is clearly
+negative the bot holds only the two strongest names. Idle cash from exits
+tops the strongest held names back up to the cap. Small 3% probe round trips are paced through the
 window so the 8-trade minimum guardrail is always met, even if the
 rotation itself never trades.
 
